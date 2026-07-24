@@ -262,10 +262,19 @@ fn start(app: &AppHandle, stage: &mut Stage, binding_id: &str, hotkey_string: &s
         return;
     };
     action.start(app, binding_id, hotkey_string);
-    if app
+    // Recording is considered started if either the microphone recorder OR
+    // (on macOS) the system-audio recorder reports an active capture. The two
+    // paths are mutually exclusive per session (gated by use_system_audio).
+    let mic_recording = app
         .try_state::<Arc<AudioRecordingManager>>()
-        .is_some_and(|a| a.is_recording())
-    {
+        .is_some_and(|a| a.is_recording());
+    #[cfg(target_os = "macos")]
+    let sys_recording = app
+        .try_state::<Arc<std::sync::Mutex<crate::system_audio::SystemAudioRecorder>>>()
+        .is_some_and(|a| a.lock().unwrap().is_recording());
+    #[cfg(not(target_os = "macos"))]
+    let sys_recording = false;
+    if mic_recording || sys_recording {
         *stage = Stage::Recording(binding_id.to_string());
     } else {
         debug!("Start for '{binding_id}' did not begin recording; staying idle");

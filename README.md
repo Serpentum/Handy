@@ -32,6 +32,17 @@ The process is entirely local:
   - **Parakeet V3** - CPU-optimized model with excellent performance and automatic language detection
 - Works on Windows, macOS, and Linux
 
+### System Audio Mode (macOS, experimental)
+
+On macOS 14.4+ you can capture **system audio output** instead of the microphone. This is useful for transcribing playback from any application (video calls, media players, browsers) while wearing headphones, where the microphone can't pick up the system's audio.
+
+- Requires **macOS 14.4 or later** (uses Apple's public Core Audio Tap API — no third-party virtual audio drivers).
+- Enable it in **Settings → General → Sound → System Audio**. When enabled, the microphone selector is disabled — capture comes entirely from the system output.
+- Audio is captured pre-mixer, so it is unaffected by the system volume setting.
+- **VAD (Voice Activity Detection) is disabled** in this mode: the entire system stream is sent to the model without silence filtering. As a result, transcription may include more filler or miss speech boundaries than the microphone path. This is a known limitation of the experimental mode and not yet tuned for mixed far-field sources.
+
+> **First run:** macOS will prompt for "System Audio Recording" permission. Grant it; capture otherwise returns empty buffers.
+
 ## Quick Start
 
 ### Installation

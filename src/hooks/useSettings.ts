@@ -10,6 +10,8 @@ interface UseSettingsReturn {
   audioDevices: AudioDevice[];
   outputDevices: AudioDevice[];
   audioFeedbackEnabled: boolean;
+  systemAudioEnabled: boolean;
+  microphoneEnabled: boolean;
   postProcessModelOptions: Record<string, string[]>;
 
   // Actions
@@ -60,6 +62,8 @@ export const useSettings = (): UseSettingsReturn => {
     audioDevices: store.audioDevices,
     outputDevices: store.outputDevices,
     audioFeedbackEnabled: store.settings?.audio_feedback || false,
+    systemAudioEnabled: store.settings?.use_system_audio || false,
+    microphoneEnabled: store.settings?.use_microphone ?? true,
     postProcessModelOptions: store.postProcessModelOptions,
     updateSetting: store.updateSetting,
     resetSetting: store.resetSetting,
