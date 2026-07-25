@@ -26,6 +26,112 @@ use tauri::{AppHandle, Emitter};
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Whether the active settings capture the microphone for the next session.
+fn microphone_mode(settings: &AppSettings) -> bool {
+    settings.use_microphone
+}
+
+/// Whether the active settings capture system audio (macOS Core Audio Tap) for
+/// the next session. Always false off-macOS (the setting can't be true there).
+#[cfg(target_os = "macos")]
+fn system_audio_mode(settings: &AppSettings) -> bool {
+    settings.use_system_audio
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_audio_mode(_settings: &AppSettings) -> bool {
+    false
+}
+
+/// Start the system-audio tap. macOS-only; on other platforms the setting can't
+/// be true (system_audio_mode returns false), so this is never called.
+///
+/// When `frame_sink` is `Some`, every resampled 16 kHz frame goes there instead
+/// of the stream router / level meter directly — used in mic+system "both" mode,
+/// where the sink is an [`crate::audio_mixer::AudioMixer`] input. When `None`
+/// (system-only mode), the recorder feeds the router and emits overlay levels
+/// directly.
+#[cfg(target_os = "macos")]
+fn start_system_audio_capture(
+    app: &AppHandle,
+    _vad_policy: VadPolicy,
+    frame_sink: Option<crate::system_audio::FrameSink>,
+) -> Result<(), String> {
+    use crate::managers::transcription::TranscriptionManager;
+    use crate::system_audio::SystemAudioRecorder;
+    use crate::utils::emit_levels;
+    debug!("start_system_audio_capture: acquiring recorder");
+    let recorder = app
+        .state::<Arc<std::sync::Mutex<SystemAudioRecorder>>>()
+        .inner()
+        .clone();
+
+    // Rebuild the recorder. In "both" mode a unified frame_sink takes over
+    // (router + level meter are handled by the caller's mixer); in system-only
+    // mode the recorder wires the stream router and level callback directly, the
+    // same two hooks the mic recorder gets via `with_audio_callback`/
+    // `with_level_callback`. The previous instance (held since boot with no
+    // callbacks) drops and tears down its idle worker thread.
+    let new_recorder = if let Some(sink) = frame_sink {
+        SystemAudioRecorder::new()?.with_frame_sink(sink)
+    } else {
+        let stream_router = app
+            .state::<Arc<TranscriptionManager>>()
+            .inner()
+            .stream_router();
+        let app_for_levels = app.clone();
+        SystemAudioRecorder::new()?
+            .with_stream_router(stream_router)
+            .with_level_callback(move |levels| {
+                emit_levels(&app_for_levels, levels);
+            })
+    };
+
+    let mut rec = recorder.lock().unwrap();
+    *rec = new_recorder;
+    debug!("start_system_audio_capture: opening recorder");
+    if let Err(e) = rec.open() {
+        error!("start_system_audio_capture: open failed: {e}");
+        return Err(e);
+    }
+    debug!("start_system_audio_capture: starting capture");
+    if let Err(e) = rec.start() {
+        error!("start_system_audio_capture: start failed: {e}");
+        return Err(e);
+    }
+    debug!(
+        "start_system_audio_capture: capture started, is_recording={}",
+        rec.is_recording()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_system_audio_capture(
+    _app: &AppHandle,
+    _vad_policy: VadPolicy,
+    _frame_sink: Option<crate::system_audio::FrameSink>,
+) -> Result<(), String> {
+    Err("System audio capture is only supported on macOS".to_string())
+}
+
+/// Stop the system-audio tap and return captured 16 kHz mono samples.
+#[cfg(target_os = "macos")]
+fn stop_system_audio_capture(app: &AppHandle) -> Result<Vec<f32>, String> {
+    use crate::system_audio::SystemAudioRecorder;
+    let recorder = app
+        .state::<Arc<std::sync::Mutex<SystemAudioRecorder>>>()
+        .inner()
+        .clone();
+    let mut rec = recorder.lock().unwrap();
+    rec.stop()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stop_system_audio_capture(_app: &AppHandle) -> Result<Vec<f32>, String> {
+    Err("System audio capture is only supported on macOS".to_string())
+}
+
 #[derive(Clone, serde::Serialize)]
 struct RecordingErrorEvent {
     error_type: String,
@@ -534,7 +640,62 @@ impl ShortcutAction for TranscribeAction {
         debug!("Microphone mode - always_on: {}", is_always_on);
 
         let mut recording_error: Option<String> = None;
-        if is_always_on {
+        let use_mic = microphone_mode(&settings);
+        let use_sys = system_audio_mode(&settings);
+        // In "both" mode a mixer time-aligns mic + system frames and feeds the
+        // combined stream to the router + level meter. The recorder frames go to
+        // the mixer instead of the router directly. VAD is disabled for both
+        // sources so neither gets trimmed mid-recording (otherwise their lengths
+        // diverge and the sample-by-sample mix drifts). No audio feedback here —
+        // the system tap would capture it.
+        let use_both = use_mic && use_sys;
+        if use_both {
+            debug!("Both mode: mixing microphone + system audio");
+            #[cfg(target_os = "macos")]
+            {
+                use crate::audio_mixer::AudioMixer;
+                use crate::audio_toolkit::audio::AudioVisualiser;
+                use crate::utils::emit_levels;
+
+                let router = tm.stream_router();
+                let app_for_levels = app.clone();
+                let visualizer = std::sync::Arc::new(std::sync::Mutex::new(AudioVisualiser::new(
+                    16_000, 512, 16, 400.0, 4000.0,
+                )));
+                let mixer = AudioMixer::new(move |mixed: &[f32]| {
+                    router.feed(mixed);
+                    if let Ok(mut viz) = visualizer.lock() {
+                        if let Some(buckets) = viz.feed(mixed) {
+                            emit_levels(&app_for_levels, &buckets);
+                        }
+                    }
+                });
+                rm.set_audio_override(mixer.mic_sink());
+                let sys_sink = mixer.sys_sink();
+
+                if let Err(e) = start_system_audio_capture(app, VadPolicy::Disabled, Some(sys_sink))
+                {
+                    debug!("System audio capture failed: {}", e);
+                    recording_error = Some(e);
+                    rm.clear_audio_override();
+                } else if let Err(e) = rm.try_start_recording(&binding_id, VadPolicy::Disabled) {
+                    debug!("Microphone capture failed: {}", e);
+                    recording_error = Some(e);
+                    rm.clear_audio_override();
+                    let _ = stop_system_audio_capture(app);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                recording_error = Some("Both mode requires macOS".to_string());
+            }
+        } else if use_sys {
+            debug!("System-audio mode: capturing system output instead of microphone");
+            if let Err(e) = start_system_audio_capture(app, VadPolicy::Disabled, None) {
+                debug!("System audio capture failed: {}", e);
+                recording_error = Some(e);
+            }
+        } else if is_always_on {
             // Always-on mode: Play audio feedback immediately, then apply mute after sound finishes
             debug!("Always-on mode: Playing audio feedback immediately");
             let rm_clone = Arc::clone(&rm);
@@ -637,15 +798,27 @@ impl ShortcutAction for TranscribeAction {
             show_transcribing_overlay(app);
         }
 
-        // Unmute before playing audio feedback so the stop sound is audible
-        rm.remove_mute();
+        let stop_settings = get_settings(app);
+        let stop_use_sys = system_audio_mode(&stop_settings);
+        let stop_use_mic = microphone_mode(&stop_settings);
+        // System / both modes captured the system output, so the stop feedback
+        // sound (and any mic-mute restore) don't apply — the sound would be
+        // captured by the tap, and the mic was never muted.
+        if !stop_use_sys && stop_use_mic {
+            // Unmute before playing audio feedback so the stop sound is audible
+            rm.remove_mute();
 
-        // Play audio feedback for recording stop
-        play_feedback_sound(app, SoundType::Stop);
+            // Play audio feedback for recording stop
+            play_feedback_sound(app, SoundType::Stop);
+        }
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
         let cancel_generation = rm.cancel_generation();
+        let settings = get_settings(app);
+        let use_mic = microphone_mode(&settings);
+        let use_sys = system_audio_mode(&settings);
+        let use_both = use_mic && use_sys;
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone());
@@ -655,7 +828,49 @@ impl ShortcutAction for TranscribeAction {
             );
 
             let stop_recording_time = Instant::now();
-            if let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) {
+            // "both" mode stops both recorders and mixes their final buffers
+            // sample-by-sample (VAD was disabled, so they cover the same span).
+            // The mic override is cleared so the next mic-only session feeds the
+            // router directly again. System-only and mic-only keep their existing
+            // sample retrieval paths.
+            let samples_opt: Option<Vec<f32>> = if use_both {
+                #[cfg(target_os = "macos")]
+                {
+                    let mic_samples = rm.stop_recording(&binding_id, cancel_generation);
+                    let sys_samples = stop_system_audio_capture(&ah).ok();
+                    rm.clear_audio_override();
+                    match (mic_samples, sys_samples) {
+                        (Some(mut m), Some(s)) => {
+                            if m.len() < s.len() {
+                                m.resize(s.len(), 0.0);
+                            }
+                            let mut mixed = crate::audio_mixer::AudioMixer::mix_buffers(&m, &s);
+                            if m.len() > s.len() {
+                                mixed.extend_from_slice(&m[s.len()..]);
+                            }
+                            Some(mixed)
+                        }
+                        (Some(m), None) => Some(m),
+                        (None, Some(s)) => Some(s),
+                        (None, None) => None,
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            } else if use_sys {
+                match stop_system_audio_capture(&ah) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        debug!("System audio stop failed: {}", e);
+                        None
+                    }
+                }
+            } else {
+                rm.stop_recording(&binding_id, cancel_generation)
+            };
+            if let Some(samples) = samples_opt {
                 debug!(
                     "Recording stopped and samples retrieved in {:?}, sample count: {}",
                     stop_recording_time.elapsed(),

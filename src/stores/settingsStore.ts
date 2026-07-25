@@ -109,6 +109,9 @@ const settingUpdaters: {
         ? "default"
         : (value as string),
     ),
+  use_system_audio: (value) =>
+    commands.updateUseSystemAudio(value as boolean),
+  use_microphone: (value) => commands.updateUseMicrophone(value as boolean),
   recording_retention_period: (value) =>
     commands.updateRecordingRetentionPeriod(value as string),
   translate_to_english: (value) =>

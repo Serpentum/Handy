@@ -4,7 +4,7 @@ use crate::audio_toolkit::{
         SmoothedVad, VAD_OFFLINE_HANGOVER_FRAMES, VAD_ONSET_FRAMES, VAD_PREFILL_FRAMES,
         VAD_STREAMING_HANGOVER_FRAMES,
     },
-    AudioRecorder, SileroVad, VadPolicy,
+    AudioFrameCallback, AudioRecorder, SileroVad, VadPolicy,
 };
 use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
@@ -263,6 +263,7 @@ fn create_audio_recorder(
     vad_path: &Path,
     app_handle: &tauri::AppHandle,
     stream_router: Arc<StreamRouter>,
+    audio_override: Arc<Mutex<Option<AudioFrameCallback>>>,
 ) -> Result<AudioRecorder, anyhow::Error> {
     // A single Silero engine covers both the offline and streaming policies (never
     // active at once within a recording), so the recorder reconfigures its
@@ -279,6 +280,9 @@ fn create_audio_recorder(
     // Recorder with VAD, a spectrum-level callback that forwards level updates to
     // the frontend, and an audio-frame callback that feeds live streaming via a
     // shared `StreamRouter` (captured directly, not via Tauri state — see its docs).
+    // An optional `audio_override` (set in mic+system "both" mode) reroutes every
+    // frame to an external sink — typically an `AudioMixer` input — instead of the
+    // router, so the two sources combine before reaching the stream.
     let recorder = AudioRecorder::new()
         .map_err(|e| anyhow::anyhow!("Failed to create AudioRecorder: {}", e))?
         .with_vad(
@@ -288,14 +292,28 @@ fn create_audio_recorder(
         )
         .with_level_callback({
             let app_handle = app_handle.clone();
+            let audio_override = Arc::clone(&audio_override);
             move |levels| {
+                // In mic+system "both" mode the AudioMixer already computes
+                // levels from the mixed signal. Emitting the mic-only spectrum
+                // here as well would race the mixer on the shared
+                // emit_levels throttle (~30 FPS) and usually win, leaving the
+                // overlay equalizer blind to system audio.
+                if audio_override.lock().map(|g| g.is_some()).unwrap_or(false) {
+                    return;
+                }
                 utils::emit_levels(&app_handle, &levels);
             }
         })
         .with_audio_callback({
-            let router = stream_router;
             move |frame| {
-                router.feed(frame);
+                if let Some(override_cb) =
+                    audio_override.lock().map(|g| g.clone()).unwrap_or_default()
+                {
+                    override_cb(frame);
+                } else {
+                    stream_router.feed(frame);
+                }
             }
         });
 
@@ -317,6 +335,12 @@ pub struct AudioRecordingManager {
     close_generation: Arc<AtomicU64>,
     cancel_generation: Arc<AtomicU64>,
     stream_router: Arc<StreamRouter>,
+    /// Optional per-frame override for the microphone recorder. When set,
+    /// recorded frames go here instead of the stream router. Used in mic+system
+    /// "both" mode to route mic frames into an [`AudioMixer`]; `None` everywhere
+    /// else. The recorder captures this by reference, so swapping it takes
+    /// effect on the next frame without recreating the recorder.
+    audio_override: Arc<Mutex<Option<AudioFrameCallback>>>,
     /// Resolution of a *named* microphone (selected or clamshell) to its cpal
     /// device, cached so on-demand recording starts skip the full device
     /// enumeration (~40-110ms). Keyed by the resolved name, so a settings
@@ -352,6 +376,7 @@ impl AudioRecordingManager {
             close_generation: Arc::new(AtomicU64::new(0)),
             cancel_generation: Arc::new(AtomicU64::new(0)),
             stream_router,
+            audio_override: Arc::new(Mutex::new(None)),
             cached_device: Arc::new(Mutex::new(None)),
         };
 
@@ -386,6 +411,19 @@ impl AudioRecordingManager {
 
     pub fn invalidate_device_cache(&self) {
         *self.cached_device.lock().unwrap() = None;
+    }
+
+    /// Reroute microphone frames to `sink` instead of the stream router. Set in
+    /// mic+system "both" mode (sink is an [`crate::audio_mixer::AudioMixer`]
+    /// input). No-op if the recorder hasn't been created yet — the override is
+    /// also read at recorder construction time.
+    pub fn set_audio_override(&self, sink: AudioFrameCallback) {
+        *self.audio_override.lock().unwrap() = Some(sink);
+    }
+
+    /// Restore direct router feeding. Call after a "both"-mode session ends.
+    pub fn clear_audio_override(&self) {
+        *self.audio_override.lock().unwrap() = None;
     }
 
     fn get_effective_microphone_device(&self, settings: &AppSettings) -> Option<cpal::Device> {
@@ -510,6 +548,7 @@ impl AudioRecordingManager {
                 &vad_path,
                 &self.app_handle,
                 Arc::clone(&self.stream_router),
+                Arc::clone(&self.audio_override),
             )?);
         }
         Ok(())
@@ -790,6 +829,10 @@ impl AudioRecordingManager {
                 if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
                     let _ = rec.stop(); // Discard the result
                 }
+
+                // Drop any "both"-mode mixer override so the next session feeds
+                // the router directly again.
+                self.clear_audio_override();
 
                 *self.is_recording.lock().unwrap() = false;
 

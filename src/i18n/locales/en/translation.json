@@ -218,11 +218,17 @@
     },
     "sound": {
       "title": "Sound",
+      "systemAudio": {
+        "label": "System Audio",
+        "description": "Capture system audio instead of microphone (macOS 14.4+ only, experimental)"
+      },
       "microphone": {
         "title": "Microphone",
         "description": "Select your preferred microphone device",
         "placeholder": "Select microphone...",
-        "loading": "Loading..."
+        "loading": "Loading...",
+        "label": "Microphone",
+        "toggleDescription": "Capture audio from the microphone. Disable to use system audio only."
       },
       "audioFeedback": {
         "label": "Audio Feedback",

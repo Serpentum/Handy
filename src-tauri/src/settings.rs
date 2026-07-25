@@ -381,6 +381,10 @@ pub struct AppSettings {
     pub clamshell_microphone: Option<String>,
     #[serde(default)]
     pub selected_output_device: Option<String>,
+    #[serde(default = "default_use_microphone")]
+    pub use_microphone: bool,
+    #[serde(default)]
+    pub use_system_audio: bool,
     #[serde(default = "default_translate_to_english")]
     pub translate_to_english: bool,
     #[serde(default = "default_selected_language")]
@@ -470,7 +474,7 @@ fn default_model() -> String {
     "".to_string()
 }
 
-const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 fn default_settings_schema_version() -> u32 {
     CURRENT_SETTINGS_SCHEMA_VERSION
@@ -482,6 +486,10 @@ fn default_push_to_talk() -> bool {
 
 fn default_always_on_microphone() -> bool {
     false
+}
+
+fn default_use_microphone() -> bool {
+    true
 }
 
 fn default_translate_to_english() -> bool {
@@ -854,6 +862,8 @@ pub fn get_default_settings() -> AppSettings {
         selected_microphone: None,
         clamshell_microphone: None,
         selected_output_device: None,
+        use_microphone: true,
+        use_system_audio: false,
         translate_to_english: false,
         selected_language: "auto".to_string(),
         overlay_position: default_overlay_position(),
@@ -1062,6 +1072,18 @@ fn apply_settings_migrations(
         updated = true;
     }
 
+    if stored_schema_version < 2 {
+        // `use_microphone` is new. Before it existed the audio source was
+        // implicit: `use_system_audio` toggled between microphone and system.
+        // Migrate that semantics forward — users on system audio stay on system
+        // (microphone off); everyone else gets the default microphone path.
+        if settings_value.get("use_microphone").is_none() {
+            settings.use_microphone = !settings.use_system_audio;
+        }
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+
     // One-time overlay migration (only while the new key is absent): the retired
     // overlay_position `none` meant "hide the overlay" → OverlayStyle::None; any
     // other position had it visible → Live. The position enum no longer has a
@@ -1149,7 +1171,7 @@ mod tests {
         // Note "log_level": 2 — the legacy numeric format, kept deliberately.
         let stored: serde_json::Value = serde_json::from_str(
             r##"{
-            "settings_schema_version": 1,
+            "settings_schema_version": 2,
             "bindings": {
                 "transcribe": {
                     "id": "transcribe",
@@ -1236,7 +1258,8 @@ mod tests {
             "transcribe_gpu_device": 0,
             "extra_recording_buffer_ms": 0,
             "vad_enabled": true,
-            "overlay_style": "live"
+            "overlay_style": "live",
+            "use_microphone": true
         }"##,
         )
         .expect("fixture is valid JSON");
@@ -1454,6 +1477,51 @@ mod tests {
             TranscribeAcceleratorSetting::Gpu
         );
         assert_eq!(settings.transcribe_gpu_device, 2);
+    }
+
+    #[test]
+    fn use_microphone_migration_preserves_legacy_system_audio_users() {
+        // A pre-2 store has no `use_microphone` field. Users who had opted into
+        // system audio must stay on it (microphone off); everyone else gets the
+        // microphone path.
+        let mut sys_settings = get_default_settings();
+        sys_settings.use_system_audio = true;
+        let sys_raw = serde_json::json!({
+            "use_system_audio": true,
+            "overlay_style": "live"
+        });
+        assert!(apply_settings_migrations(&mut sys_settings, &sys_raw));
+        assert!(!sys_settings.use_microphone, "system-audio user stays off mic");
+        assert!(sys_settings.use_system_audio);
+        assert_eq!(
+            sys_settings.settings_schema_version,
+            CURRENT_SETTINGS_SCHEMA_VERSION
+        );
+
+        let mut mic_settings = get_default_settings();
+        let mic_raw = serde_json::json!({ "overlay_style": "live" });
+        assert!(apply_settings_migrations(&mut mic_settings, &mic_raw));
+        assert!(
+            mic_settings.use_microphone,
+            "default user gets the microphone path"
+        );
+    }
+
+    #[test]
+    fn use_microphone_migration_noop_for_current_schema() {
+        let mut settings = get_default_settings();
+        settings.use_microphone = true;
+        let raw = serde_json::json!({
+            "settings_schema_version": CURRENT_SETTINGS_SCHEMA_VERSION,
+            "onboarding_completed": false,
+            "whats_new_last_seen_version": default_whats_new_last_seen_version(),
+            "overlay_style": "live",
+            "use_microphone": true
+        });
+        assert!(
+            !apply_settings_migrations(&mut settings, &raw),
+            "a current-schema store must not be rewritten"
+        );
     }
 
     #[test]

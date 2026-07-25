@@ -32,6 +32,10 @@ The process is entirely local:
   - **Parakeet V3** - CPU-optimized model with excellent performance and automatic language detection
 - Works on Windows, macOS, and Linux
 
+### System Audio Mode (macOS, experimental)
+
+On macOS 14.4+ Handy can capture **system audio output** instead of — or in addition to — the microphone. See the [Audio Sources](#audio-sources-macos) section below for the full details on the microphone, system-audio, and combined modes.
+
 ## Quick Start
 
 ### Installation
@@ -487,6 +491,33 @@ The goal is to create both a useful tool and a foundation for others to build up
     <img src="sponsor-images/boltai.jpg" alt="Bolt AI" width="120" height="120">
   </a>
 </div>
+
+## Audio Sources (macOS)
+
+Handy can capture from three sources, selectable in **Settings → General → Sound** via two toggles — **Microphone** and **System Audio** — that enforce an "at least one source on" rule (disabling the last active one swaps to the other).
+
+### Microphone (default)
+
+Captures from the selected input device, runs through VAD for silence filtering, and feeds the live transcription stream in real time. Works on every platform.
+
+### System Audio
+
+Captures the entire system output (any app) via Apple's public Core Audio Process Tap API on **macOS 14.4+** — no third-party virtual audio drivers.
+
+- Captured pre-mixer, so it is unaffected by the system volume setting.
+- VAD is disabled: the whole system stream goes to the model without silence filtering, so transcription may include more filler or miss speech boundaries. This is a known limitation of the experimental mode.
+- On first run macOS prompts for the "System Audio Recording" permission; capture otherwise returns empty buffers.
+
+### Microphone + System Audio (both)
+
+Mixes the microphone and the system output into a single live stream — useful when you want both your own voice **and** playback (a video call, media, a browser tab) transcribed together.
+
+- A live mixer time-aligns the two 16 kHz mono sources by frame count and emits a sample-summed frame to the transcription stream and the overlay level meter, so live transcription and the equalizer work just like in single-source mode.
+- An anti-growth guard zero-pads a stalled side past ~90 ms, so a lagging source can't accumulate unbounded.
+- VAD is disabled for **both** sources in this mode so their lengths stay aligned for the sample-by-sample mix.
+- The mixer sums samples at equal weight; a louder source (e.g. loud media playback) can mask a quieter one. If the microphone is hard to pick up over the system output, lower the source volume or use the microphone-only mode.
+
+> On macOS 14.4+ all three modes share the same recording shortcut. Off-macOS only the microphone mode is available.
 
 ## Related Projects
 

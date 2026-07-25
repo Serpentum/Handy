@@ -270,6 +270,46 @@ pub fn get_selected_output_device(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 #[specta::specta]
+pub fn update_use_system_audio(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    // Never let both sources be off — force the microphone on if disabling
+    // system audio would leave no input. Symmetric logic in update_use_microphone.
+    if !enabled && !settings.use_microphone {
+        settings.use_microphone = true;
+    }
+    settings.use_system_audio = enabled;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_use_system_audio(app: AppHandle) -> Result<bool, String> {
+    let settings = get_settings(&app);
+    Ok(settings.use_system_audio)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn update_use_microphone(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    if !enabled && !settings.use_system_audio {
+        settings.use_system_audio = true;
+    }
+    settings.use_microphone = enabled;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_use_microphone(app: AppHandle) -> Result<bool, String> {
+    let settings = get_settings(&app);
+    Ok(settings.use_microphone)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn play_test_sound(app: AppHandle, sound_type: String) {
     let sound = match sound_type.as_str() {
         "start" => audio_feedback::SoundType::Start,

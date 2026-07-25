@@ -2,6 +2,7 @@ mod actions;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_intelligence;
 mod audio_feedback;
+mod audio_mixer;
 pub mod audio_toolkit;
 mod catalog;
 pub mod cli;
@@ -16,6 +17,8 @@ pub mod portable;
 mod settings;
 mod shortcut;
 mod signal_handle;
+#[cfg(target_os = "macos")]
+pub mod system_audio;
 mod transcription_coordinator;
 mod tray;
 mod tray_i18n;
@@ -168,6 +171,15 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     let history_manager =
         Arc::new(HistoryManager::new(app_handle).expect("Failed to initialize history manager"));
 
+    // System-audio recorder (macOS-only, Core Audio Process Taps). Lazily opened
+    // on first use_system_audio capture; held in state so actions.rs can route
+    // mic ↔ system at start/stop time.
+    #[cfg(target_os = "macos")]
+    let system_audio_recorder = Arc::new(std::sync::Mutex::new(
+        system_audio::SystemAudioRecorder::new()
+            .expect("Failed to construct system audio recorder"),
+    ));
+
     // Initialize the transcribe-cpp native backend (logging + backend module
     // registration) once, before any whisper model is loaded.
     managers::transcription::init_transcribe_backend();
@@ -180,6 +192,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(model_manager.clone());
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
+    #[cfg(target_os = "macos")]
+    app_handle.manage(system_audio_recorder.clone());
     app_handle.manage(tray::CurrentTrayIconState::new());
 
     // Note: Shortcuts are NOT initialized here.
@@ -692,6 +706,10 @@ pub fn run(cli_args: CliArgs) {
             commands::audio::get_available_output_devices,
             commands::audio::set_selected_output_device,
             commands::audio::get_selected_output_device,
+            commands::audio::update_use_system_audio,
+            commands::audio::get_use_system_audio,
+            commands::audio::update_use_microphone,
+            commands::audio::get_use_microphone,
             commands::audio::play_test_sound,
             commands::audio::check_custom_sounds,
             commands::audio::set_clamshell_microphone,

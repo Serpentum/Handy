@@ -84,6 +84,21 @@ pub fn cancel_current_operation(app: &AppHandle) {
     let recording_was_active = audio_manager.is_recording();
     audio_manager.cancel_recording();
 
+    // In mic+system "both" mode the microphone recorder above is only half
+    // the capture — stop the system-audio tap too, otherwise it keeps running
+    // (and keeps feeding a now-dead mixer) after the session is cancelled.
+    #[cfg(target_os = "macos")]
+    {
+        let sys_recorder = app
+            .try_state::<Arc<std::sync::Mutex<crate::system_audio::SystemAudioRecorder>>>();
+        if let Some(rec) = sys_recorder {
+            let mut rec = rec.lock().unwrap();
+            if rec.is_recording() {
+                let _ = rec.stop();
+            }
+        }
+    }
+
     // Abandon any live streaming transcription
     let tm = app.state::<Arc<TranscriptionManager>>();
     tm.cancel_stream();
